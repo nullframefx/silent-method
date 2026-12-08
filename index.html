@@ -63,9 +63,9 @@
 <header>
   <span class="chip">FREE · OPEN SOURCE</span>
   <h1>Full quality.<br>Zero cost.</h1>
-  <p class="sub">Repack your MP4 in the browser into the stream format TikTok plays at 720p60. No account, no upload, no re-encode.</p>
+  <p class="sub">Repack your MP4 in the browser the same way paid optimizers do. No account, no upload, no re-encode.</p>
   <div class="pills"><a class="btn w" href="#drop">Patch a video</a><a class="btn g" href="https://github.com/AscendedTweaks/silent-method">View source</a></div>
-  <div class="feats"><span><b>HD</b>Bit-identical frames</span><span><b>60</b>Plays 720p60</span><span><b>1s</b>Done in a second</span><span><b>0</b>No sign-up</span></div>
+  <div class="feats"><span><b>HD</b>Bit-identical frames</span><span><b>4K</b>Keeps your resolution</span><span><b>1s</b>Done in a second</span><span><b>0</b>No sign-up</span></div>
 </header>
 <div id="drop" class="card"><span class="btn w">Choose video</span><p>or drop MP4 / MOV files here · several at once work</p>
   <input id="pick" type="file" accept="video/mp4,video/quicktime,.mp4,.mov" multiple hidden></div>
@@ -80,25 +80,29 @@
 
 <h2>FAQ</h2>
 <section class="faq">
-  <details class="card"><summary>What does it change?</summary><p>Only the container: video and audio are copied into an MPEG-TS stream. The file keeps its .mp4 name.</p></details>
-  <details class="card"><summary>Is my video re-encoded?</summary><p>No. Every video frame and audio sample stays bit-identical.</p></details>
-  <details class="card"><summary>My phone shows 0:00 or plays only sound?</summary><p>Normal. Many galleries can't play this stream format. TikTok reads it fine, upload it as usual.</p></details>
+  <details class="card"><summary>What does it change?</summary><p>Only the container: the index moves to the end of the file and the last few audio frames (under 0.1 s at the very end) become silent. Video is untouched.</p></details>
+  <details class="card"><summary>Is my video re-encoded?</summary><p>No. Every video frame stays bit-identical.</p></details>
+  <details class="card"><summary>The file looks odd in my gallery?</summary><p>Some players stumble over the last frames. TikTok reads it fine, upload it as usual.</p></details>
   <details class="card"><summary>Is my file uploaded anywhere?</summary><p>No. It is processed in this tab.</p></details>
-  <details class="card"><summary>Which files work?</summary><p>MP4 or MOV with H.264 video and AAC audio, up to 5 minutes, not fragmented.</p></details>
+  <details class="card"><summary>Which files work?</summary><p>MP4 or MOV, up to 5 minutes, not fragmented. The silent audio ending is used for stereo AAC.</p></details>
   <details class="card"><summary>Does it always work?</summary><p>No guarantee: TikTok can change its pipeline any time. Upload on desktop web, not in the app.</p></details>
 </section>
 </main>
 <footer><div><span>Silent Method · free and open source</span><span>Not affiliated with TikTok.</span></div></footer>
 
 <script>
-// Remux to MPEG-TS, same idea as Zilem's "Zeta 1": video and audio packets are copied, only the container
-// changes. The output keeps the .mp4 name; TikTok reads it, phone galleries often can't play it.
+// Same container edit as Zilem's current optimizer (checked 2026-12-05 against one of its outputs): the media data
+// stays untouched where it is, the old moov becomes a 'free' box, the last audio frames are swapped for silent AAC
+// frames in a second mdat, and a rebuilt moov goes to the end of the file. Nothing is re-encoded.
 const MAX_SEC = 300; // 5 min limit per video
-const VPID = 0x100, APID = 0x101, PMT = 0x1000, START = 1.4 * 90000; // ffmpeg's default 1.4 s start offset
-const SC = new Uint8Array([0, 0, 0, 1]), AUD = new Uint8Array([0, 0, 0, 1, 9, 0xf0]);
+const N_SILENT = 4;
+// shortcut: silent AAC-LC stereo frame taken from Zilem's output; other audio layouts keep all their frames
+const SILENT = new Uint8Array([0xa0, 0x98, 0x00, 0x40, 0x01, 0x28, 0x00, 0x64, 0x00, 0x00, 0x03, 0x50, 0x00, 0x00, 0x38]);
+const TAG = 'Silent Method';
 const dv = u => new DataView(u.buffer, u.byteOffset, u.byteLength);
 const str = (u, o) => String.fromCharCode(u[o], u[o + 1], u[o + 2], u[o + 3]);
 const u32 = (u, o) => dv(u).getUint32(o);
+const latin1 = s => Uint8Array.from(s, c => c.charCodeAt(0));
 
 function cat(arrs) {
   const out = new Uint8Array(arrs.reduce((n, a) => n + a.length, 0));
@@ -106,6 +110,17 @@ function cat(arrs) {
   for (const a of arrs) { out.set(a, p); p += a.length; }
   return out;
 }
+function be32(...ns) {
+  const u = new Uint8Array(4 * ns.length), d = dv(u);
+  ns.forEach((n, i) => d.setUint32(4 * i, n));
+  return u;
+}
+function be64(...ns) {
+  const u = new Uint8Array(8 * ns.length), d = dv(u);
+  ns.forEach((n, i) => d.setBigUint64(8 * i, BigInt(n)));
+  return u;
+}
+const box = (t, ...parts) => { const b = cat(parts); return cat([be32(8 + b.length), latin1(t), b]); };
 function* children(u, start = 0) {
   for (let p = start; p < u.length;) {
     let size = u32(u, p), h = 8;
@@ -117,63 +132,27 @@ function* children(u, start = 0) {
 function find(u, ...path) {
   for (const [t, b] of children(u)) if (t === path[0]) return path.length === 1 ? b : find(b, ...path.slice(1));
 }
+// rebuilds a container; fn(type, body) returns the new box, null to drop it, or undefined to keep it
+const rebox = (u, fn) => cat([...children(u)].map(([t, b]) => { const r = fn(t, b); return r === null ? new Uint8Array(0) : r ?? box(t, b); }));
 
 function trackInfo(trak) {
   const st = Object.fromEntries(children(find(trak, 'mdia', 'minf', 'stbl')));
   const mdhd = find(trak, 'mdia', 'mdhd'), md = dv(mdhd);
   const [timescale, duration] = mdhd[0] === 0 ? [md.getUint32(12), md.getUint32(16)] : [md.getUint32(20), Number(md.getBigUint64(24))];
-  const deltas = [];
-  for (let k = 0, s = st.stts; k < u32(s, 4); k++) for (let c = u32(s, 8 + 8 * k), d = u32(s, 12 + 8 * k); c--;) deltas.push(d);
-  const z = st.stsz, ss = u32(z, 4), n = u32(z, 8), sizes = [];
-  for (let k = 0; k < Math.min(n, deltas.length); k++) sizes.push(ss || u32(z, 12 + 4 * k)); // only timed samples
+  const z = st.stsz, ss = u32(z, 4), sizes = [];
+  for (let k = 0; k < u32(z, 8); k++) sizes.push(ss || u32(z, 12 + 4 * k));
   const chunks = [];
   if (st.stco) for (let k = 0; k < u32(st.stco, 4); k++) chunks.push(u32(st.stco, 8 + 4 * k));
   else for (let k = 0; k < u32(st.co64, 4); k++) chunks.push(Number(dv(st.co64).getBigUint64(8 + 8 * k)));
   const stsc = [];
   for (let k = 0; k < u32(st.stsc, 4); k++) stsc.push([u32(st.stsc, 8 + 12 * k), u32(st.stsc, 12 + 12 * k), u32(st.stsc, 16 + 12 * k)]);
   if (u32(st.stsd, 4) !== 1 || stsc.some(e => e[2] !== 1)) throw new Error('multiple sample descriptions not supported');
-  const offs = [];
-  for (let ci = 0, ei = 0; ci < chunks.length; ci++) {
-    while (ei + 1 < stsc.length && stsc[ei + 1][0] <= ci + 1) ei++;
-    for (let k = 0, o = chunks[ci]; k < stsc[ei][1] && offs.length < sizes.length; k++) { offs.push(o); o += sizes[offs.length - 1]; }
-  }
-  let shift = 0; // shortcut: media_time of first edit only, empty edits (delays) ignored
-  const elst = find(trak, 'edts', 'elst');
-  if (elst) for (let k = 0; k < u32(elst, 4); k++) {
-    const t = elst[0] === 0 ? dv(elst).getInt32(12 + 8 * k) : Number(dv(elst).getBigInt64(16 + 16 * k));
-    if (t !== -1) { shift = t; break; }
-  }
-  const dts = [], cts = sizes.map(() => 0);
-  deltas.reduce((t, d) => (dts.push(t), t + d), 0);
-  if (st.ctts) for (let k = 0, i = 0; k < u32(st.ctts, 4); k++) for (let c = u32(st.ctts, 8 + 8 * k), o = dv(st.ctts).getInt32(12 + 8 * k); c--;) cts[i++] = o;
-  const keys = st.stss && new Set(Array.from({ length: u32(st.stss, 4) }, (_, k) => u32(st.stss, 8 + 4 * k)));
+  const counts = chunks.map((_, ci) => stsc.filter(e => e[0] <= ci + 1).pop()[1]); // samples per chunk
   return { handler: str(find(trak, 'mdia', 'hdlr'), 8), codec: str(st.stsd, 12), entry: st.stsd.subarray(16, 8 + u32(st.stsd, 8)),
-    timescale, duration, sizes, offs, shift, dts, cts, keys };
+    timescale, duration, sizes, chunks, counts, co64: !st.stco };
 }
 
-function avcConfig(entry) { // NAL length size + SPS/PPS as Annex-B, from avcC
-  const c = find(entry.subarray(78), 'avcC'); // 78 bytes of fixed VisualSampleEntry fields
-  const ps = [];
-  let p = 5;
-  for (let r = 0; r < 2; r++) for (let n = r ? c[p++] : c[p++] & 31; n--;) {
-    const len = c[p] << 8 | c[p + 1];
-    ps.push(SC, c.subarray(p + 2, p + 2 + len));
-    p += 2 + len;
-  }
-  return { nl: (c[4] & 3) + 1, ps: cat(ps) };
-}
-function annexB(sample, { nl, ps }, key) {
-  const out = key ? [AUD, ps] : [AUD];
-  for (let p = 0; p + nl <= sample.length;) {
-    let n = 0;
-    for (let k = 0; k < nl; k++) n = n * 256 + sample[p + k];
-    p += nl;
-    if ((sample[p] & 31) !== 9) out.push(SC, sample.subarray(p, p + n)); // own AUD already added
-    p += n;
-  }
-  return cat(out);
-}
-function adtsMaker(entry) { // frame length -> 7-byte ADTS header, from the esds AudioSpecificConfig
+function aacInfo(entry) { // [object type, channels] from the esds AudioSpecificConfig
   const ver = entry[8] << 8 | entry[9];
   const e = find(entry.subarray(28 + (ver === 1 ? 16 : ver === 2 ? 36 : 0)), 'esds');
   let p = 4;
@@ -184,50 +163,31 @@ function adtsMaker(entry) { // frame length -> 7-byte ADTS header, from the esds
   if (fl & 32) p += 2;
   desc(); p += 13; // DecoderConfigDescriptor
   desc(); // AudioSpecificConfig; shortcut: plain AAC object types only (no escape value 31)
-  const obj = e[p] >> 3, freq = (e[p] & 7) << 1 | e[p + 1] >> 7, ch = e[p + 1] >> 3 & 15;
-  return n => { const l = n + 7; return new Uint8Array([0xff, 0xf1, (obj - 1) << 6 | freq << 2 | ch >> 2, (ch & 3) << 6 | l >> 11, l >> 3 & 255, (l & 7) << 5 | 31, 0xfc]); };
+  return [e[p] >> 3, e[p + 1] >> 3 & 15];
 }
 
-function crc32(bytes) { // MPEG-2 CRC for PAT/PMT
-  let c = -1;
-  for (const b of bytes) { c ^= b << 24; for (let k = 0; k < 8; k++) c = c & 0x80000000 ? c << 1 ^ 0x04c11db7 : c << 1; }
-  return c >>> 0;
-}
-function section(tableId, body) { // pointer_field + PSI section with CRC
-  const s = cat([new Uint8Array([tableId, 0xb0 | (body.length + 9) >> 8, (body.length + 9) & 255, 0, 1, 0xc1, 0, 0]), body]);
-  const c = crc32(s);
-  return cat([new Uint8Array([0]), s, new Uint8Array([c >>> 24, c >> 16 & 255, c >> 8 & 255, c & 255])]);
-}
-function ts(cc, pid, data, pcr) { // one PES or section -> whole 188-byte packets, last one stuffed via adaptation field
-  const afFirst = pcr === undefined ? 0 : 8, n = Math.max(1, Math.ceil((data.length + afFirst) / 184));
-  const out = new Uint8Array(n * 188);
-  for (let i = 0, p = 0; i < n; i++) {
-    const o = i * 188, af = i ? 0 : afFirst, take = Math.min(184 - af, data.length - p), stuff = 184 - af - take;
-    cc[pid] = ((cc[pid] ?? 15) + 1) & 15;
-    out.set([0x47, (i ? 0 : 0x40) | pid >> 8, pid & 255, (af || stuff ? 0x30 : 0x10) | cc[pid]], o);
-    let q = o + 4;
-    if (af || stuff) {
-      out[q++] = af + stuff - 1;
-      if (af + stuff > 1) {
-        out[q++] = af ? 0x10 : 0;
-        if (af) { out.set([pcr >>> 25, pcr >>> 17 & 255, pcr >>> 9 & 255, pcr >>> 1 & 255, (pcr & 1) << 7 | 0x7e, 0], q); q += 6; }
-        out.fill(0xff, q, o + 4 + af + stuff);
-        q = o + 4 + af + stuff;
-      }
-    }
-    out.set(data.subarray(p, p + take), q);
-    p += take;
+function silentStbl(stbl, tr, base) { // last N_SILENT audio frames -> SILENT frames in one new chunk at `base`
+  const counts = tr.counts.slice(), chunks = tr.chunks.slice();
+  for (let drop = N_SILENT; drop;) {
+    const d = Math.min(drop, counts[counts.length - 1]);
+    counts[counts.length - 1] -= d; drop -= d;
+    if (!counts[counts.length - 1]) { counts.pop(); chunks.pop(); }
   }
-  return out;
-}
-const stamp = (pre, t) => [pre << 4 | (t / 2 ** 30 & 7) << 1 | 1, t >> 22 & 255, (t >> 15 & 127) << 1 | 1, t >> 7 & 255, (t & 127) << 1 | 1];
-function pes(sid, pts, dts, payload) {
-  const two = pts !== dts, hl = two ? 10 : 5, len = sid === 0xe0 ? 0 : 3 + hl + payload.length; // video: unbounded length
-  return cat([new Uint8Array([0, 0, 1, sid, len >> 8, len & 255, 0x80, two ? 0xc0 : 0x80, hl, ...stamp(two ? 3 : 2, pts), ...(two ? stamp(1, dts) : [])]), payload]);
+  chunks.push(base); counts.push(N_SILENT);
+  const stsc = [];
+  counts.forEach((c, i) => { if (stsc[stsc.length - 2] !== c) stsc.push(i + 1, c, 1); });
+  const sizes = tr.sizes.slice(0, -N_SILENT).concat(Array(N_SILENT).fill(SILENT.length));
+  return rebox(stbl, t => {
+    if (t === 'stsz') return box(t, be32(0, 0, sizes.length, ...sizes));
+    if (t === 'stsc') return box(t, be32(0, stsc.length / 3, ...stsc));
+    if (t === 'stco') return box(t, be32(0, chunks.length, ...chunks));
+    if (t === 'co64') return box(t, be32(0, chunks.length), be64(...chunks));
+  });
 }
 
-// read(offset, length) -> Promise<Uint8Array>; returns the output as Uint8Array parts
+// read(offset, length) -> Promise<Uint8Array>; returns the output as parts: Uint8Array or [offset, length] of the input
 async function silentPatch(read, fileSize) {
+  const top = [];
   let moov;
   for (let p = 0; p < fileSize;) {
     const h = await read(p, 16);
@@ -236,35 +196,41 @@ async function silentPatch(read, fileSize) {
     if (size === 1) { size = Number(dv(h).getBigUint64(8)); hl = 16; } else if (size === 0) size = fileSize - p;
     if (t === 'moof') throw new Error('fragmented MP4 not supported');
     if (t === 'moov') moov = (await read(p, size)).subarray(hl);
+    top.push([t, p, size]);
     p += size;
   }
   if (!moov) throw new Error('not a valid MP4 (moov missing)');
-  const tracks = [...children(moov)].filter(([t]) => t === 'trak').map(([, b]) => trackInfo(b));
-  const v = tracks.find(tr => tr.handler === 'vide'), a = tracks.find(tr => tr.handler === 'soun');
+  const traks = [...children(moov)].filter(([t]) => t === 'trak').map(([, b]) => trackInfo(b));
+  const v = traks.find(tr => tr.handler === 'vide'), a = traks.find(tr => tr.handler === 'soun');
   if (!v) throw new Error('no video track');
   if (v.duration / v.timescale > MAX_SEC) throw new Error('video longer than 5 minutes');
-  if (!/^avc[13]$/.test(v.codec)) throw new Error('only H.264 video supported'); // shortcut: HEVC needs hvcC + stream type 0x24
-  if (a && a.codec !== 'mp4a') throw new Error('only AAC audio supported');
-  const avc = avcConfig(v.entry), adts = a && adtsMaker(a.entry);
+  const swap = a && a.codec === 'mp4a' && a.sizes.length > N_SILENT && aacInfo(a.entry).join() === '2,2';
+  const base = fileSize + 8; // payload of the new mdat
+  if (swap && !a.co64 && base + SILENT.length * N_SILENT > 2 ** 32) throw new Error('file too large');
 
-  const pat = section(0, new Uint8Array([0, 1, 0xe0 | PMT >> 8, PMT & 255]));
-  const pmt = section(2, new Uint8Array([0xe0 | VPID >> 8, VPID & 255, 0xf0, 0, 0x1b, 0xe0 | VPID >> 8, VPID & 255, 0xf0, 0,
-    ...(a ? [0x0f, 0xe0 | APID >> 8, APID & 255, 0xf0, 0] : [])]));
-  const ev = []; // all samples in decode order, video first on ties
-  for (const tr of [v, a]) if (tr) tr.dts.forEach((d, s) => ev.push({ t: (d - tr.shift) / tr.timescale, tr, s }));
-  ev.sort((x, y) => x.t - y.t || (x.tr !== v) - (y.tr !== v) || x.s - y.s);
+  let ti = 0;
+  const tag = box('udta', box('meta', new Uint8Array(4), box('hdlr', new Uint8Array(8), latin1('mdir'), new Uint8Array(13)),
+    box('ilst', box('\xa9too', box('data', be32(1, 0), latin1(TAG))))));
+  const newMoov = box('moov', rebox(moov, (t, b) => {
+    if (t === 'udta') return null;
+    if (t !== 'trak') return;
+    const tr = traks[ti++];
+    const trak = rebox(b, (t2, b2) => t2 === 'mdia' && tr === a && swap
+      ? box(t2, rebox(b2, (t3, b3) => t3 === 'minf' ? box(t3, rebox(b3, (t4, b4) => t4 === 'stbl' ? box(t4, silentStbl(b4, tr, base)) : undefined)) : undefined))
+      : undefined);
+    return box('trak', trak, tr === v ? tag : new Uint8Array(0));
+  }));
 
-  const cc = {}, parts = [];
-  let lastPsi = -Infinity;
-  for (const { t, tr, s } of ev) {
-    const data = await read(tr.offs[s], tr.sizes[s]), d90 = Math.round(t * 90000), dts = d90 + START;
-    if (d90 - lastPsi >= 9000) { parts.push(ts(cc, 0, pat), ts(cc, PMT, pmt)); lastPsi = d90; } // PAT/PMT every 0.1 s
-    if (tr === v) {
-      const pts = dts + Math.round(tr.cts[s] * 90000 / tr.timescale);
-      parts.push(ts(cc, VPID, pes(0xe0, pts, dts, annexB(data, avc, !tr.keys || tr.keys.has(s + 1))), Math.max(0, d90)));
-    } else parts.push(ts(cc, APID, pes(0xc0, dts, dts, cat([adts(data.length), data]))));
+  const parts = [];
+  for (const [t, p, size] of top) {
+    if (t !== 'moov') { parts.push([p, size]); continue; }
+    const old = await read(p, size);
+    old.set(latin1('free'), 4); // keep the bytes, only the type changes
+    parts.push(old);
   }
-  return { parts, frames: v.sizes.length };
+  if (swap) parts.push(box('mdat', ...Array(N_SILENT).fill(SILENT)));
+  parts.push(newMoov);
+  return { parts, frames: v.sizes.length, fakes: swap ? N_SILENT : 0 };
 }
 
 if (typeof document !== 'undefined') {
@@ -275,7 +241,7 @@ if (typeof document !== 'undefined') {
     try {
       const read = async (o, n) => new Uint8Array(await file.slice(o, o + n).arrayBuffer());
       const { parts, frames } = await silentPatch(read, file.size);
-      const blob = new Blob(parts, { type: 'video/mp4' });
+      const blob = new Blob(parts.map(p => Array.isArray(p) ? file.slice(p[0], p[0] + p[1]) : p), { type: 'video/mp4' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = file.name.replace(/\.[^.]+$/, '') + '_tt.mp4';
