@@ -94,7 +94,7 @@
 <footer><div><span>Silent Method · free and open source</span><span>Not affiliated with TikTok.</span></div></footer>
 
 <script>
-// Same container edit as Zilem's current optimizer (checked 2026-12-05 against one of its outputs): the media data
+// Same container edit as Zilem's current optimizer (checked 2026-12-05 and 2026-12-16 against its outputs): the media data
 // stays untouched where it is, the old moov becomes a 'free' box, the last audio frames are swapped for silent AAC
 // frames in a second mdat, and a rebuilt moov goes to the end of the file. Nothing is re-encoded.
 const MAX_SEC = 300; // 5 min limit per video
@@ -210,6 +210,18 @@ async function silentPatch(read, fileSize) {
   const swap = a && a.codec === 'mp4a' && a.sizes.length > N_SILENT && aacInfo(a.entry).join() === '2,2';
   const base = fileSize + 8; // payload of the new mdat
   if (swap && !a.co64 && base + SILENT.length * N_SILENT > 2 ** 32) throw new Error('file too large');
+  // Like Zilem's output: the old moov (as 'free') sits directly in front of the first mdat. If it was behind the
+  // media data, it moves in front of it and every chunk offset grows by its size.
+  const mi = top.findIndex(([t]) => t === 'mdat'), oi = top.findIndex(([t]) => t === 'moov');
+  const shift = mi >= 0 && oi > mi ? top[oi][2] : 0;
+  if (shift) for (const tr of traks) {
+    tr.chunks = tr.chunks.map(c => c + shift);
+    if (!tr.co64 && Math.max(...tr.chunks) >= 2 ** 32) throw new Error('file too large');
+  }
+  const shiftStbl = (stbl, tr) => rebox(stbl, t => {
+    if (t === 'stco') return box(t, be32(0, tr.chunks.length, ...tr.chunks));
+    if (t === 'co64') return box(t, be32(0, tr.chunks.length), be64(...tr.chunks));
+  });
 
   let ti = 0;
   const tag = box('udta', box('meta', new Uint8Array(4), box('hdlr', new Uint8Array(8), latin1('mdir'), new Uint8Array(13)),
@@ -218,19 +230,21 @@ async function silentPatch(read, fileSize) {
     if (t === 'udta') return null;
     if (t !== 'trak') return;
     const tr = traks[ti++];
-    const trak = rebox(b, (t2, b2) => t2 === 'mdia' && tr === a && swap
-      ? box(t2, rebox(b2, (t3, b3) => t3 === 'minf' ? box(t3, rebox(b3, (t4, b4) => t4 === 'stbl' ? box(t4, silentStbl(b4, tr, base)) : undefined)) : undefined))
+    const newStbl = tr === a && swap ? b4 => silentStbl(b4, tr, base) : shift ? b4 => shiftStbl(b4, tr) : null;
+    const trak = rebox(b, (t2, b2) => t2 === 'mdia' && newStbl
+      ? box(t2, rebox(b2, (t3, b3) => t3 === 'minf' ? box(t3, rebox(b3, (t4, b4) => t4 === 'stbl' ? box(t4, newStbl(b4)) : undefined)) : undefined))
       : undefined);
     return box('trak', trak, tr === v ? tag : new Uint8Array(0));
   }));
 
   const parts = [];
-  for (const [t, p, size] of top) {
-    if (t !== 'moov') { parts.push([p, size]); continue; }
-    const old = await read(p, size);
-    old.set(latin1('free'), 4); // keep the bytes, only the type changes
-    parts.push(old);
-  }
+  const old = await read(top[oi][1], top[oi][2]);
+  old.set(latin1('free'), 4); // keep the bytes, only the type changes
+  top.forEach(([t, p, size], i) => {
+    if (i === mi) parts.push(old);
+    if (t !== 'moov') parts.push([p, size]);
+  });
+  if (mi < 0) parts.push(old);
   if (swap) parts.push(box('mdat', ...Array(N_SILENT).fill(SILENT)));
   parts.push(newMoov);
   return { parts, frames: v.sizes.length, fakes: swap ? N_SILENT : 0 };
